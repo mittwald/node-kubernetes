@@ -7,6 +7,44 @@ import { AgentOptions } from "https";
 import { SecureClientSessionOptions } from "http2";
 import * as http2 from "http2";
 
+const debug = require("debug")("kubernetes:config");
+
+const tokenFileRereadIntervalMs = 60_000;
+
+class TokenFile {
+    private token: string;
+    private readAt: number;
+
+    public constructor(private readonly path: string) {
+        this.token = this.read();
+        this.readAt = Date.now();
+    }
+
+    public current(): string {
+        if (Date.now() - this.readAt < tokenFileRereadIntervalMs) {
+            return this.token;
+        }
+
+        try {
+            this.token = this.read();
+            this.readAt = Date.now();
+        } catch (err) {
+            debug("could not re-read token file %o, keeping the previous token: %O", this.path, err);
+        }
+
+        return this.token;
+    }
+
+    private read(): string {
+        const token = fs.readFileSync(this.path, "utf-8").trim();
+        if (token === "") {
+            throw new Error(`token file ${this.path} is empty`);
+        }
+
+        return token;
+    }
+}
+
 export interface IKubernetesClientConfig {
     apiServerURL: string;
     namespace: string;
@@ -19,13 +57,19 @@ export interface IKubernetesClientConfig {
 export class GenericClientConfig implements IKubernetesClientConfig {
     public apiServerURL: string;
     public namespace: string;
+    private readonly tokenFile?: TokenFile;
 
     public constructor(private readonly kubeconfig: Config) {
         const context = this.kubeconfig.contexts.find((c) => c.name === this.kubeconfig["current-context"])!;
         const cluster = this.kubeconfig.clusters.find((c) => c.name === context.context.cluster)!;
+        const user = this.kubeconfig.users.find((c) => c.name === context.context.user)!;
 
         this.apiServerURL = cluster.cluster.server.replace(/\/$/, "");
         this.namespace = context.context.namespace || "default";
+
+        if (!user.user.token && user.user.tokenFile) {
+            this.tokenFile = new TokenFile(user.user.tokenFile);
+        }
     }
 
     private getHTTPSAgentOptions(): AgentOptions {
@@ -85,8 +129,9 @@ export class GenericClientConfig implements IKubernetesClientConfig {
 
         const out = { ...headers };
 
-        if (user.user.token) {
-            out[http2.constants.HTTP2_HEADER_AUTHORIZATION] = "Bearer " + user.user.token;
+        const token = user.user.token || this.tokenFile?.current();
+        if (token) {
+            out[http2.constants.HTTP2_HEADER_AUTHORIZATION] = "Bearer " + token;
         }
 
         if (user.user.username && user.user.password) {
@@ -105,8 +150,9 @@ export class GenericClientConfig implements IKubernetesClientConfig {
             opts.headers = {};
         }
 
-        if (user.user.token) {
-            opts.headers.Authorization = "Bearer " + user.user.token;
+        const token = user.user.token || this.tokenFile?.current();
+        if (token) {
+            opts.headers.Authorization = "Bearer " + token;
         }
 
         if (user.user.username && user.user.password) {
@@ -150,7 +196,7 @@ export class InClusterConfig extends GenericClientConfig {
                 {
                     name: "serviceaccount",
                     user: {
-                        token: fs.readFileSync("/var/run/secrets/kubernetes.io/serviceaccount/token", "utf-8"),
+                        tokenFile: "/var/run/secrets/kubernetes.io/serviceaccount/token",
                     },
                 },
             ],

@@ -3,20 +3,33 @@ import type * as nodeFs from "fs";
 import * as os from "os";
 import * as path from "path";
 import { GenericClientConfig, InClusterConfig } from "../src";
+import { User } from "../src/types/config";
 
 const realFs: typeof nodeFs = jest.requireActual("fs");
 
 const serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+const justBeforeOneMinute = 59_000;
 const oneMinuteAndASecond = 61_000;
 
-const configWithTokenFile = (tokenFile: string): GenericClientConfig =>
+const configForUser = (user: User["user"]): GenericClientConfig =>
     new GenericClientConfig({
         apiVersion: "v1",
-        users: [{ name: "foo", user: { tokenFile } }],
+        users: [{ name: "foo", user }],
         clusters: [{ name: "foo", cluster: { server: "https://kubernetes" } }],
         contexts: [{ name: "foo", context: { user: "foo", cluster: "foo" } }],
         "current-context": "foo",
     });
+
+const restAuthorizationHeaders = (config: GenericClientConfig): string[] => {
+    const headers = config.mapAxiosOptions<AxiosRequestConfig>({}).headers ?? {};
+
+    return Object.keys(headers)
+        .filter((name) => name.toLowerCase() === "authorization")
+        .map((name) => String(headers[name]));
+};
+
+const watchAuthorizationHeader = (config: GenericClientConfig): string | undefined =>
+    config.mapHeaders({}).authorization;
 
 describe(GenericClientConfig.name, () => {
     let tokenFile: string;
@@ -32,52 +45,125 @@ describe(GenericClientConfig.name, () => {
         realFs.rmSync(path.dirname(tokenFile), { recursive: true, force: true });
     });
 
-    test("sends the token read from tokenFile", () => {
-        const config = configWithTokenFile(tokenFile);
+    describe("with a static token", () => {
+        test("sends exactly one authorization header in REST requests", () => {
+            const config = configForUser({ token: "static-token" });
 
-        expect(config.mapHeaders({})).toHaveProperty("authorization", "Bearer first-token");
-        expect(config.mapAxiosOptions<AxiosRequestConfig>({}).headers).toHaveProperty(
-            "authorization",
-            "Bearer first-token",
-        );
+            expect(restAuthorizationHeaders(config)).toEqual(["Bearer static-token"]);
+        });
+
+        test("sends the token in watch headers", () => {
+            const config = configForUser({ token: "static-token" });
+
+            expect(watchAuthorizationHeader(config)).toBe("Bearer static-token");
+        });
     });
 
-    test("sends a rotated token from tokenFile in watch headers", () => {
-        const config = configWithTokenFile(tokenFile);
-        config.mapHeaders({});
+    describe("with a tokenFile", () => {
+        test("sends exactly one authorization header in REST requests", () => {
+            const config = configForUser({ tokenFile });
 
-        realFs.writeFileSync(tokenFile, "rotated-token");
-        jest.advanceTimersByTime(oneMinuteAndASecond);
+            expect(restAuthorizationHeaders(config)).toEqual(["Bearer first-token"]);
+        });
 
-        expect(config.mapHeaders({})).toHaveProperty("authorization", "Bearer rotated-token");
+        test("keeps sending the cached token within one minute", () => {
+            const config = configForUser({ tokenFile });
+
+            realFs.writeFileSync(tokenFile, "rotated-token");
+            jest.advanceTimersByTime(justBeforeOneMinute);
+
+            expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
+        });
+
+        test("sends a rotated token in watch headers", () => {
+            const config = configForUser({ tokenFile });
+
+            realFs.writeFileSync(tokenFile, "rotated-token");
+            jest.advanceTimersByTime(oneMinuteAndASecond);
+
+            expect(watchAuthorizationHeader(config)).toBe("Bearer rotated-token");
+        });
+
+        test("sends a rotated token in REST requests", () => {
+            const config = configForUser({ tokenFile });
+
+            realFs.writeFileSync(tokenFile, "rotated-token");
+            jest.advanceTimersByTime(oneMinuteAndASecond);
+
+            expect(restAuthorizationHeaders(config)).toEqual(["Bearer rotated-token"]);
+        });
+
+        test("caches the rotated token for another minute", () => {
+            const config = configForUser({ tokenFile });
+            realFs.writeFileSync(tokenFile, "rotated-token");
+            jest.advanceTimersByTime(oneMinuteAndASecond);
+            watchAuthorizationHeader(config);
+
+            realFs.writeFileSync(tokenFile, "third-token");
+            jest.advanceTimersByTime(justBeforeOneMinute);
+
+            expect(watchAuthorizationHeader(config)).toBe("Bearer rotated-token");
+        });
+
+        test("keeps the last token while the file is unreadable and picks up the next one", () => {
+            const config = configForUser({ tokenFile });
+
+            realFs.rmSync(tokenFile);
+            jest.advanceTimersByTime(oneMinuteAndASecond);
+            expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
+
+            realFs.writeFileSync(tokenFile, "rotated-token");
+            jest.advanceTimersByTime(oneMinuteAndASecond);
+            expect(watchAuthorizationHeader(config)).toBe("Bearer rotated-token");
+        });
+
+        test("keeps the last token when the file becomes empty", () => {
+            const config = configForUser({ tokenFile });
+
+            realFs.writeFileSync(tokenFile, "\n");
+            jest.advanceTimersByTime(oneMinuteAndASecond);
+
+            expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
+        });
+
+        test("fails on construction when the file does not exist", () => {
+            realFs.rmSync(tokenFile);
+
+            expect(() => configForUser({ tokenFile })).toThrow(/ENOENT/);
+        });
+
+        test("fails on construction when the file is empty", () => {
+            realFs.writeFileSync(tokenFile, "");
+
+            expect(() => configForUser({ tokenFile })).toThrow(/empty/);
+        });
     });
 
-    test("sends a rotated token from tokenFile in REST requests", () => {
-        const config = configWithTokenFile(tokenFile);
-        config.mapAxiosOptions({});
+    describe("with a static token and a tokenFile", () => {
+        test("prefers the token read from the file", () => {
+            const config = configForUser({ token: "static-token", tokenFile });
 
-        realFs.writeFileSync(tokenFile, "rotated-token");
-        jest.advanceTimersByTime(oneMinuteAndASecond);
+            expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
+            expect(restAuthorizationHeaders(config)).toEqual(["Bearer first-token"]);
+        });
 
-        expect(config.mapAxiosOptions<AxiosRequestConfig>({}).headers).toHaveProperty(
-            "authorization",
-            "Bearer rotated-token",
-        );
-    });
+        test("falls back to the static token while the file has never been readable", () => {
+            realFs.rmSync(tokenFile);
 
-    test("keeps sending the last token when tokenFile becomes unreadable", () => {
-        const config = configWithTokenFile(tokenFile);
+            const config = configForUser({ token: "static-token", tokenFile });
 
-        realFs.rmSync(tokenFile);
-        jest.advanceTimersByTime(oneMinuteAndASecond);
+            expect(watchAuthorizationHeader(config)).toBe("Bearer static-token");
+        });
 
-        expect(config.mapHeaders({})).toHaveProperty("authorization", "Bearer first-token");
-    });
+        test("switches to the file once it becomes readable", () => {
+            realFs.rmSync(tokenFile);
+            const config = configForUser({ token: "static-token", tokenFile });
 
-    test("fails on construction when tokenFile cannot be read", () => {
-        realFs.rmSync(tokenFile);
+            realFs.writeFileSync(tokenFile, "rotated-token");
+            jest.advanceTimersByTime(oneMinuteAndASecond);
 
-        expect(() => configWithTokenFile(tokenFile)).toThrow();
+            expect(watchAuthorizationHeader(config)).toBe("Bearer rotated-token");
+        });
     });
 });
 
@@ -87,11 +173,11 @@ describe(InClusterConfig.name, () => {
     beforeEach(() => {
         jest.useFakeTimers();
         currentServiceAccountToken = "first-token";
-        const readFileSync = realFs.readFileSync;
+        const originalReadFileSync = realFs.readFileSync;
         jest.spyOn(realFs, "readFileSync").mockImplementation(((file: nodeFs.PathOrFileDescriptor, options?: unknown) =>
             file === serviceAccountTokenPath
                 ? currentServiceAccountToken
-                : readFileSync(file, options as never)) as typeof realFs.readFileSync);
+                : originalReadFileSync(file, options as never)) as typeof realFs.readFileSync);
     });
 
     afterEach(() => {
@@ -101,11 +187,11 @@ describe(InClusterConfig.name, () => {
 
     test("sends the rotated service account token after the kubelet replaced it", () => {
         const config = new InClusterConfig();
-        expect(config.mapHeaders({})).toHaveProperty("authorization", "Bearer first-token");
+        expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
 
         currentServiceAccountToken = "rotated-token";
         jest.advanceTimersByTime(oneMinuteAndASecond);
 
-        expect(config.mapHeaders({})).toHaveProperty("authorization", "Bearer rotated-token");
+        expect(watchAuthorizationHeader(config)).toBe("Bearer rotated-token");
     });
 });

@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as yaml from "yamljs";
-import { Config } from "./types/config";
+import { Cluster, Config, User } from "./types/config";
 import { AxiosRequestConfig } from "axios";
 import * as https from "https";
 import { AgentOptions } from "https";
@@ -12,36 +12,32 @@ const debug = require("debug")("kubernetes:config");
 const tokenFileRereadIntervalMs = 60_000;
 
 class TokenFile {
-    private token: string;
-    private readAt: number;
+    private token?: string;
+    private nextReadAtMs = 0;
 
-    public constructor(private readonly path: string) {
-        this.token = this.read();
-        this.readAt = Date.now();
-    }
+    public constructor(private readonly path: string) {}
 
-    public current(): string {
-        if (Date.now() - this.readAt < tokenFileRereadIntervalMs) {
-            return this.token;
-        }
+    public read(): void {
+        this.nextReadAtMs = performance.now() + tokenFileRereadIntervalMs;
 
-        try {
-            this.token = this.read();
-            this.readAt = Date.now();
-        } catch (err) {
-            debug("could not re-read token file %o, keeping the previous token: %O", this.path, err);
-        }
-
-        return this.token;
-    }
-
-    private read(): string {
         const token = fs.readFileSync(this.path, "utf-8").trim();
         if (token === "") {
             throw new Error(`token file ${this.path} is empty`);
         }
 
-        return token;
+        this.token = token;
+    }
+
+    public lastReadToken(): string | undefined {
+        if (performance.now() >= this.nextReadAtMs) {
+            try {
+                this.read();
+            } catch (err) {
+                debug("could not read token file %o: %s", this.path, (err as Error).message);
+            }
+        }
+
+        return this.token;
     }
 }
 
@@ -57,25 +53,39 @@ export interface IKubernetesClientConfig {
 export class GenericClientConfig implements IKubernetesClientConfig {
     public apiServerURL: string;
     public namespace: string;
+    private readonly cluster: Cluster;
+    private readonly user: User;
     private readonly tokenFile?: TokenFile;
 
-    public constructor(private readonly kubeconfig: Config) {
-        const context = this.kubeconfig.contexts.find((c) => c.name === this.kubeconfig["current-context"])!;
-        const cluster = this.kubeconfig.clusters.find((c) => c.name === context.context.cluster)!;
-        const user = this.kubeconfig.users.find((c) => c.name === context.context.user)!;
+    public constructor(kubeconfig: Config) {
+        const context = kubeconfig.contexts.find((c) => c.name === kubeconfig["current-context"])!;
+        this.cluster = kubeconfig.clusters.find((c) => c.name === context.context.cluster)!;
+        this.user = kubeconfig.users.find((c) => c.name === context.context.user)!;
 
-        this.apiServerURL = cluster.cluster.server.replace(/\/$/, "");
+        this.apiServerURL = this.cluster.cluster.server.replace(/\/$/, "");
         this.namespace = context.context.namespace || "default";
 
-        if (!user.user.token && user.user.tokenFile) {
-            this.tokenFile = new TokenFile(user.user.tokenFile);
+        const { token, tokenFile } = this.user.user;
+        if (tokenFile) {
+            this.tokenFile = new TokenFile(tokenFile);
+            if (token) {
+                this.tokenFile.lastReadToken();
+            } else {
+                this.tokenFile.read();
+            }
         }
     }
 
+    /**
+     * A token read from tokenFile takes precedence over token; token is only used while tokenFile has never been
+     * readable (kubeconfig AuthInfo.tokenFile).
+     */
+    private bearerToken(): string | undefined {
+        return this.tokenFile?.lastReadToken() ?? this.user.user.token;
+    }
+
     private getHTTPSAgentOptions(): AgentOptions {
-        const context = this.kubeconfig.contexts.find((c) => c.name === this.kubeconfig["current-context"])!;
-        const cluster = this.kubeconfig.clusters.find((c) => c.name === context.context.cluster)!;
-        const user = this.kubeconfig.users.find((c) => c.name === context.context.user)!;
+        const { cluster, user } = this;
 
         const httpsOpts: AgentOptions = {};
 
@@ -124,39 +134,32 @@ export class GenericClientConfig implements IKubernetesClientConfig {
     }
 
     public mapHeaders(headers: Record<string, string>): Record<string, string> {
-        const context = this.kubeconfig.contexts.find((c) => c.name === this.kubeconfig["current-context"])!;
-        const user = this.kubeconfig.users.find((c) => c.name === context.context.user)!;
+        const { username, password } = this.user.user;
 
         const out = { ...headers };
 
-        const token = user.user.token || this.tokenFile?.current();
+        const token = this.bearerToken();
         if (token) {
             out[http2.constants.HTTP2_HEADER_AUTHORIZATION] = "Bearer " + token;
         }
 
-        if (user.user.username && user.user.password) {
+        if (username && password) {
             out[http2.constants.HTTP2_HEADER_AUTHORIZATION] =
-                "Basic " + Buffer.from(user.user.username + ":" + user.user.password).toString("base64");
+                "Basic " + Buffer.from(username + ":" + password).toString("base64");
         }
 
         return out;
     }
 
     public mapAxiosOptions<T extends AxiosRequestConfig = AxiosRequestConfig>(opts: T): T {
-        const context = this.kubeconfig.contexts.find((c) => c.name === this.kubeconfig["current-context"])!;
-        const user = this.kubeconfig.users.find((c) => c.name === context.context.user)!;
+        const { username, password } = this.user.user;
 
         if (!opts.headers) {
             opts.headers = {};
         }
 
-        const token = user.user.token || this.tokenFile?.current();
-        if (token) {
-            opts.headers.Authorization = "Bearer " + token;
-        }
-
-        if (user.user.username && user.user.password) {
-            opts.auth = { username: user.user.username, password: user.user.password };
+        if (username && password) {
+            opts.auth = { username, password };
         }
 
         const headers = this.mapHeaders({});

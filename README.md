@@ -54,10 +54,14 @@ const api = new KubernetesAPI(client);
 ```
 
 `InClusterConfig` re-reads the service account token from
-`/var/run/secrets/kubernetes.io/serviceaccount/token` when the cached token is
-older than one minute, so it keeps working with projected, short-lived tokens
-that the kubelet rotates. The same applies to a `tokenFile` in a kubeconfig user
-without a `token`.
+`/var/run/secrets/kubernetes.io/serviceaccount/token` at most once per minute,
+so it keeps working with projected, short-lived tokens that the kubelet rotates.
+The same applies to a `tokenFile` in a kubeconfig user. Without a `token`, the
+constructor throws if the file is missing or empty. If the file later becomes
+missing, empty or unreadable, the last token read is kept without a time limit
+and the next read is attempted a minute later. A token read from `tokenFile`
+takes precedence over `token`; `token` is only used while `tokenFile` has never
+been readable.
 
 ### General usage
 

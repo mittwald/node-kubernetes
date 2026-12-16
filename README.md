@@ -53,6 +53,22 @@ const client = new KubernetesRESTClient(config);
 const api = new KubernetesAPI(client);
 ```
 
+`InClusterConfig` re-reads the service account token from
+`/var/run/secrets/kubernetes.io/serviceaccount/token` at most once per minute,
+so it keeps working with projected, short-lived tokens that the kubelet rotates.
+The same applies to a `tokenFile` in a kubeconfig user. Without a `token`, the
+constructor throws if the file is missing or empty. If the file later becomes
+missing, empty or unreadable, the last token read is kept without a time limit
+and the next read is attempted a minute later. A non-empty token read from
+`tokenFile` takes precedence over `token`; `token` is only used until such a
+token has been read.
+
+Treat kubeconfigs passed to `GenericClientConfig` or `FileBasedConfig` as
+trusted input, as kubectl does: a `tokenFile` (like `certificate-authority`,
+`client-certificate` and `client-key`) can name any file the process can read,
+and the content of a `tokenFile` can be sent as bearer token to the configured
+server. Do not pass kubeconfigs from less trusted sources.
+
 ### General usage
 
 ```typescript

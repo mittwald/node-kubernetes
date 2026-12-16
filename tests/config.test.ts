@@ -126,6 +126,20 @@ describe(GenericClientConfig.name, () => {
             expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
         });
 
+        test("waits a full minute after a failed read before reading again", () => {
+            const config = configForUser({ tokenFile });
+            realFs.rmSync(tokenFile);
+            jest.advanceTimersByTime(oneMinuteAndASecond);
+            watchAuthorizationHeader(config);
+
+            realFs.writeFileSync(tokenFile, "rotated-token");
+            jest.advanceTimersByTime(justBeforeOneMinute);
+            expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
+
+            jest.advanceTimersByTime(oneMinuteAndASecond - justBeforeOneMinute);
+            expect(watchAuthorizationHeader(config)).toBe("Bearer rotated-token");
+        });
+
         test("fails on construction when the file does not exist", () => {
             realFs.rmSync(tokenFile);
 
@@ -155,6 +169,22 @@ describe(GenericClientConfig.name, () => {
             expect(watchAuthorizationHeader(config)).toBe("Bearer static-token");
         });
 
+        test("falls back to the static token while the file is empty", () => {
+            realFs.writeFileSync(tokenFile, " \n");
+
+            const config = configForUser({ token: "static-token", tokenFile });
+
+            expect(watchAuthorizationHeader(config)).toBe("Bearer static-token");
+        });
+
+        test("keeps the file token read on construction when the file disappears before the first request", () => {
+            const config = configForUser({ token: "static-token", tokenFile });
+
+            realFs.rmSync(tokenFile);
+
+            expect(watchAuthorizationHeader(config)).toBe("Bearer first-token");
+        });
+
         test("switches to the file once it becomes readable", () => {
             realFs.rmSync(tokenFile);
             const config = configForUser({ token: "static-token", tokenFile });
@@ -164,6 +194,57 @@ describe(GenericClientConfig.name, () => {
 
             expect(watchAuthorizationHeader(config)).toBe("Bearer rotated-token");
         });
+    });
+
+    describe("with username and password", () => {
+        const basicCredentials = "Basic " + Buffer.from("alice:secret").toString("base64");
+
+        test("sends basic credentials in watch headers", () => {
+            const config = configForUser({ username: "alice", password: "secret" });
+
+            expect(watchAuthorizationHeader(config)).toBe(basicCredentials);
+        });
+
+        test("sends basic credentials in REST requests", () => {
+            const config = configForUser({ username: "alice", password: "secret" });
+
+            expect(config.mapAxiosOptions<AxiosRequestConfig>({}).auth).toEqual({
+                username: "alice",
+                password: "secret",
+            });
+            expect(restAuthorizationHeaders(config)).toEqual([basicCredentials]);
+        });
+
+        test("takes precedence over a token on both transports", () => {
+            const config = configForUser({ token: "static-token", username: "alice", password: "secret" });
+
+            expect(watchAuthorizationHeader(config)).toBe(basicCredentials);
+            expect(restAuthorizationHeaders(config)).toEqual([basicCredentials]);
+        });
+    });
+
+    test("uses the cluster and user of the current context", () => {
+        const config = new GenericClientConfig({
+            apiVersion: "v1",
+            users: [
+                { name: "first", user: { token: "first-user-token" } },
+                { name: "second", user: { token: "second-user-token" } },
+            ],
+            clusters: [
+                { name: "first", cluster: { server: "https://first" } },
+                { name: "second", cluster: { server: "https://second/" } },
+            ],
+            contexts: [
+                { name: "first", context: { user: "first", cluster: "first" } },
+                { name: "second", context: { user: "second", cluster: "second", namespace: "apps" } },
+            ],
+            "current-context": "second",
+        });
+
+        expect(config.apiServerURL).toBe("https://second");
+        expect(config.namespace).toBe("apps");
+        expect(watchAuthorizationHeader(config)).toBe("Bearer second-user-token");
+        expect(restAuthorizationHeaders(config)).toEqual(["Bearer second-user-token"]);
     });
 });
 

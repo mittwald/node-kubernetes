@@ -28,7 +28,7 @@ class TokenFile {
         this.token = token;
     }
 
-    public lastReadToken(): string | undefined {
+    public getOrRefreshToken(): string | undefined {
         if (performance.now() >= this.nextReadAtMs) {
             try {
                 this.read();
@@ -69,7 +69,7 @@ export class GenericClientConfig implements IKubernetesClientConfig {
         if (tokenFile) {
             this.tokenFile = new TokenFile(tokenFile);
             if (token) {
-                this.tokenFile.lastReadToken();
+                this.tokenFile.getOrRefreshToken();
             } else {
                 this.tokenFile.read();
             }
@@ -77,11 +77,11 @@ export class GenericClientConfig implements IKubernetesClientConfig {
     }
 
     /**
-     * A token read from tokenFile takes precedence over token; token is only used while tokenFile has never been
-     * readable (kubeconfig AuthInfo.tokenFile).
+     * A non-empty token read from tokenFile takes precedence over token; token is only used until such a token has
+     * been read (kubeconfig AuthInfo.tokenFile).
      */
     private bearerToken(): string | undefined {
-        return this.tokenFile?.lastReadToken() ?? this.user.user.token;
+        return this.tokenFile?.getOrRefreshToken() ?? this.user.user.token;
     }
 
     private getHTTPSAgentOptions(): AgentOptions {

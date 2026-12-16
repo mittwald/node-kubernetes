@@ -227,18 +227,21 @@ describe(GenericClientConfig.name, () => {
         const config = new GenericClientConfig({
             apiVersion: "v1",
             users: [
-                { name: "first", user: { token: "first-user-token" } },
-                { name: "second", user: { token: "second-user-token" } },
+                { name: "first-user", user: { token: "first-user-token" } },
+                { name: "second-user", user: { token: "second-user-token" } },
             ],
             clusters: [
-                { name: "first", cluster: { server: "https://first" } },
-                { name: "second", cluster: { server: "https://second/" } },
+                { name: "first-cluster", cluster: { server: "https://first" } },
+                { name: "second-cluster", cluster: { server: "https://second/" } },
             ],
             contexts: [
-                { name: "first", context: { user: "first", cluster: "first" } },
-                { name: "second", context: { user: "second", cluster: "second", namespace: "apps" } },
+                { name: "first-context", context: { user: "first-user", cluster: "first-cluster" } },
+                {
+                    name: "second-context",
+                    context: { user: "second-user", cluster: "second-cluster", namespace: "apps" },
+                },
             ],
-            "current-context": "second",
+            "current-context": "second-context",
         });
 
         expect(config.apiServerURL).toBe("https://second");

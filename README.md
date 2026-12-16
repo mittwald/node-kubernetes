@@ -66,7 +66,7 @@ token has been read.
 Treat kubeconfigs passed to `GenericClientConfig` or `FileBasedConfig` as
 trusted input, as kubectl does: a `tokenFile` (like `certificate-authority`,
 `client-certificate` and `client-key`) can name any file the process can read,
-and the content of a `tokenFile` is sent as bearer token to the configured
+and the content of a `tokenFile` can be sent as bearer token to the configured
 server. Do not pass kubeconfigs from less trusted sources.
 
 ### General usage
